@@ -1,119 +1,76 @@
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <array>
+#include "Engine.h"
+using trazo::Region;
 
-static constexpr int kLanes = 4, kSteps = 32; // 2 compases de 4/4 en semicorcheas
-static const char* const kNames[kLanes] = { "STUTTER", "REVERSE", "TAPE STOP", "THROW" };
-static const juce::uint32 kColours[kLanes] = { 0xfff2d04b, 0xff4aa8e8, 0xfff28ab2, 0xfff0523d };
+static const char* const kNames[] = { "REVERSE", "STUTTER", "TAPE STOP", "PHONE", "THROW" };
+static const juce::uint32 kCol[] = { 0xff4aa8e8, 0xfff2d04b, 0xfff28ab2, 0xff6ed39a, 0xfff0523d };
+static constexpr int kBins = 32, kPeaks = 256 * 32; // 64 compases
 
 class TrazoProcessor : public juce::AudioProcessor
 {
 public:
     TrazoProcessor() : AudioProcessor (BusesProperties().withInput ("In", juce::AudioChannelSet::stereo())
                                                         .withOutput ("Out", juce::AudioChannelSet::stereo()))
-    {
-        for (int i = 0; i < kLanes; ++i)
-        {
-            addParameter (mix[i] = new juce::AudioParameterFloat (juce::ParameterID { "mix" + juce::String (i), 1 },
-                                                                  juce::String (kNames[i]) + " mix", 0.0f, 1.0f, 1.0f));
-            lanes[i] = 0;
-        }
-    }
+    { for (auto& p : peaks) p = 0.0f; }
 
-    void prepareToPlay (double sr, int) override
-    {
-        rate = sr;
-        history.setSize (2, (int) (sr * 30));
-        echo.setSize (2, (int) (sr * 2));
-        history.clear(); echo.clear();
-        write = echoWrite = 0;
-        freePpq = 0;
-    }
+    void prepareToPlay (double sr, int) override { engine.prepare (sr); rate = sr; }
     void releaseResources() override {}
     bool isBusesLayoutSupported (const BusesLayout& l) const override
-    {
-        return l.getMainInputChannelSet() == juce::AudioChannelSet::stereo()
-            && l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
-    }
+    { return l.getMainInputChannelSet() == juce::AudioChannelSet::stereo() && l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo(); }
 
-    void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
+    void processBlock (juce::AudioBuffer<float>& b, juce::MidiBuffer&) override
     {
-        juce::ScopedNoDenormals noDenormals;
-        double bpm = 120.0, ppq = freePpq;
-        bool playing = true;
-        if (auto* head = getPlayHead())
-            if (auto pos = head->getPosition())
+        juce::ScopedNoDenormals nd;
+        double bpm = 120, ppq = 0; bool playing = false;
+        if (auto* h = getPlayHead())
+            if (auto pos = h->getPosition())
             {
                 bpm = pos->getBpm().orFallback (120.0);
-                if (auto p = pos->getPpqPosition()) { ppq = *p; playing = pos->getIsPlaying(); }
+                ppq = pos->getPpqPosition().orFallback (0.0);
+                playing = pos->getIsPlaying();
             }
-
-        const double spb = rate * 60.0 / bpm; // muestras por negra
-        const int size = history.getNumSamples(), echoSize = echo.getNumSamples();
-        const int echoTime = juce::jlimit (1, echoSize - 1, (int) (spb * 0.75));
-
-        for (int n = 0; n < buffer.getNumSamples(); ++n)
-        {
-            double beat = std::fmod (ppq + n / spb, 8.0);
-            if (beat < 0) beat += 8.0;
-            const int step = juce::jlimit (0, kSteps - 1, (int) (beat * 4.0));
-
-            // para cada efecto: tiempo dentro del trazo (t) y largo del trazo (len), en muestras
-            bool on[kLanes] = {}; double t[kLanes] = {}, len[kLanes] = {};
-            for (int l = 0; l < kLanes; ++l)
+        if (playing)
+            for (int i = 0; i < b.getNumSamples(); ++i)
             {
-                const juce::uint32 bits = lanes[l].load();
-                if (! playing || ! ((bits >> step) & 1u)) continue;
-                int a = step, b = step;
-                while (a > 0 && ((bits >> (a - 1)) & 1u)) --a;
-                while (b < kSteps - 1 && ((bits >> (b + 1)) & 1u)) ++b;
-                on[l] = true;
-                t[l] = (beat - a * 0.25) * spb;
-                len[l] = (b - a + 1) * 0.25 * spb;
+                const int bin = (int) ((ppq + i * bpm / (60.0 * rate)) * kBins);
+                if (bin < 0 || bin >= kPeaks) continue;
+                const float v = std::abs (b.getSample (0, i));
+                peaks[(size_t) bin] = bin == lastBin ? std::max (peaks[(size_t) bin].load(), v) : v;
+                lastBin = bin;
             }
-
-            // efectos de tiempo: si se pisan, gana tape stop, luego reverse, luego stutter
-            const int fx = on[2] ? 2 : on[1] ? 1 : on[0] ? 0 : -1;
-            double delay = 0, wet = 0;
-            if (fx >= 0)
-            {
-                if (fx == 0) { const double loop = spb * 0.5; delay = t[0] - std::fmod (t[0], loop); }
-                if (fx == 1) delay = 2.0 * t[1] + 1.0;
-                if (fx == 2) delay = t[2] * t[2] / (2.0 * len[2]);
-                const double fade = rate * 0.004;
-                wet = juce::jlimit (0.0, 1.0, juce::jmin (t[fx], len[fx] - t[fx]) / fade) * mix[fx]->get();
-            }
-            const int back = juce::jlimit (0, size - 1, (int) delay);
-
-            for (int ch = 0; ch < 2; ++ch)
-            {
-                const float dry = buffer.getSample (ch, n);
-                history.setSample (ch, write, dry);
-                float out = dry;
-                if (fx >= 0)
-                    out += (float) wet * (history.getSample (ch, (write - back + size) % size) - dry);
-
-                const float tail = echo.getSample (ch, (echoWrite - echoTime + echoSize) % echoSize);
-                echo.setSample (ch, echoWrite, (on[3] ? out * mix[3]->get() : 0.0f) + tail * 0.5f);
-                buffer.setSample (ch, n, out + tail);
-            }
-            write = (write + 1) % size;
-            echoWrite = (echoWrite + 1) % echoSize;
+        {   // el hilo de audio nunca espera a la interfaz
+            const juce::SpinLock::ScopedTryLockType tl (lock);
+            if (tl.isLocked()) { local = shared; localCount = count; }
         }
-
-        freePpq = ppq + buffer.getNumSamples() / spb;
-        const double shown = std::fmod (ppq, 8.0);
-        playhead = playing ? (float) ((shown < 0 ? shown + 8.0 : shown) / 8.0) : -1.0f;
+        engine.process (b.getArrayOfWritePointers(), b.getNumSamples(), ppq, bpm, playing, local.data(), localCount);
+        playhead = playing ? ppq : -1.0;
     }
 
-    void getStateInformation (juce::MemoryBlock& dest) override
+    std::vector<Region> getRegions()
+    { const juce::SpinLock::ScopedLockType sl (lock); return { shared.begin(), shared.begin() + count }; }
+    void setRegions (const std::vector<Region>& v)
     {
-        juce::MemoryOutputStream s (dest, false);
-        for (int i = 0; i < kLanes; ++i) { s.writeInt ((int) lanes[i].load()); s.writeFloat (mix[i]->get()); }
+        const juce::SpinLock::ScopedLockType sl (lock);
+        count = juce::jmin ((int) v.size(), trazo::kMaxRegions);
+        std::copy_n (v.begin(), count, shared.begin());
     }
-    void setStateInformation (const void* data, int bytes) override
+
+    void getStateInformation (juce::MemoryBlock& d) override
     {
-        if (bytes < kLanes * 8) return;
-        juce::MemoryInputStream s (data, (size_t) bytes, false);
-        for (int i = 0; i < kLanes; ++i) { lanes[i] = (juce::uint32) s.readInt(); *mix[i] = s.readFloat(); }
+        juce::MemoryOutputStream s (d, false);
+        for (auto& r : getRegions()) { s.writeDouble (r.start); s.writeDouble (r.end); s.writeInt (r.fx); s.writeFloat (r.amount); }
+    }
+    void setStateInformation (const void* data, int n) override
+    {
+        juce::MemoryInputStream s (data, (size_t) n, false);
+        std::vector<Region> v;
+        while (s.getNumBytesRemaining() >= 24)
+        {
+            Region r; r.start = s.readDouble(); r.end = s.readDouble(); r.fx = juce::jlimit (0, trazo::NumFx - 1, s.readInt()); r.amount = s.readFloat();
+            v.push_back (r);
+        }
+        setRegions (v);
     }
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -121,21 +78,22 @@ public:
     const juce::String getName() const override { return "TrazoFX"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
-    double getTailLengthSeconds() const override { return 4.0; }
+    double getTailLengthSeconds() const override { return 6.0; }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}
     const juce::String getProgramName (int) override { return {}; }
     void changeProgramName (int, const juce::String&) override {}
 
-    std::atomic<juce::uint32> lanes[kLanes];
-    std::atomic<float> playhead { -1.0f };
-    juce::AudioParameterFloat* mix[kLanes];
+    std::array<std::atomic<float>, kPeaks> peaks;
+    std::atomic<double> playhead { -1.0 };
 
 private:
-    juce::AudioBuffer<float> history, echo;
-    int write = 0, echoWrite = 0;
-    double rate = 44100, freePpq = 0;
+    trazo::Engine engine;
+    std::array<Region, trazo::kMaxRegions> shared {}, local {};
+    int count = 0, localCount = 0, lastBin = -1;
+    double rate = 48000;
+    juce::SpinLock lock;
 };
 
 class TrazoEditor : public juce::AudioProcessorEditor, private juce::Timer
@@ -143,70 +101,130 @@ class TrazoEditor : public juce::AudioProcessorEditor, private juce::Timer
 public:
     explicit TrazoEditor (TrazoProcessor& p) : AudioProcessorEditor (p), proc (p)
     {
-        for (int i = 0; i < kLanes; ++i)
+        for (int i = 0; i < trazo::NumFx; ++i)
         {
-            auto& k = knobs[i];
-            k.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-            k.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-            k.setColour (juce::Slider::rotarySliderFillColourId, juce::Colour (kColours[i]));
-            addAndMakeVisible (k);
-            links[i] = std::make_unique<juce::SliderParameterAttachment> (*p.mix[i], k);
+            auto& b = tools[i];
+            b.setButtonText (kNames[i]);
+            b.setColour (juce::TextButton::buttonOnColourId, juce::Colour (kCol[i]).darker());
+            b.setClickingTogglesState (true); b.setRadioGroupId (1);
+            b.onClick = [this, i] { fx = i; };
+            addAndMakeVisible (b);
         }
-        clear.onClick = [this] { for (auto& l : proc.lanes) l = 0; repaint(); };
-        addAndMakeVisible (clear);
-        setSize (760, 420);
+        tools[0].setToggleState (true, juce::dontSendNotification);
+        undo.onClick = [this] { if (! history.empty()) { proc.setRegions (history.back()); history.pop_back(); selected = -1; } };
+        addAndMakeVisible (undo);
+        amount.setRange (0.0, 1.0); amount.setValue (1.0);
+        amount.onDragStart = [this] { history.push_back (proc.getRegions()); };
+        amount.onValueChange = [this]
+        {
+            auto v = proc.getRegions();
+            if (selected >= 0 && selected < (int) v.size()) { v[(size_t) selected].amount = (float) amount.getValue(); proc.setRegions (v); }
+        };
+        addAndMakeVisible (amount);
+        setSize (900, 460);
         startTimerHz (30);
     }
 
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (juce::Colour (0xff1b1b1d));
-        g.setColour (juce::Colours::white);
-        g.setFont (22.0f);
-        g.drawText ("TrazoFX", 20, 10, 200, 30, juce::Justification::centredLeft);
-        const float cw = grid.getWidth() / (float) kSteps, rh = grid.getHeight() / (float) kLanes;
-        for (int l = 0; l < kLanes; ++l)
+        g.fillAll (juce::Colour (0xff161618));
+        g.setColour (juce::Colour (0xff232327)); g.fillRoundedRectangle (area.toFloat(), 8.0f);
+        g.reduceClipRegion (area);
+        for (double b = std::floor (first); b < first + span; b += 1.0)
         {
-            for (int s = 0; s < kSteps; ++s)
-            {
-                const bool lit = (proc.lanes[l].load() >> s) & 1u;
-                g.setColour (lit ? juce::Colour (kColours[l]) : juce::Colour ((s / 4) % 2 ? 0xff242427 : 0xff2b2b2f));
-                g.fillRect (grid.getX() + s * cw + 0.5f, grid.getY() + l * rh + 2.0f, cw - 1.0f, rh - 4.0f);
-            }
-            g.setColour (juce::Colour (kColours[l]));
-            g.setFont (13.0f);
-            g.drawText (kNames[l], 20 + l * 150, 395, 100, 18, juce::Justification::centred);
+            g.setColour (juce::Colours::white.withAlpha (std::fmod (b, 4.0) == 0 ? 0.25f : 0.08f));
+            g.fillRect (xOf (b), (float) area.getY(), 1.0f, (float) area.getHeight());
         }
-        const float ph = proc.playhead.load();
-        if (ph >= 0) { g.setColour (juce::Colours::white); g.fillRect (grid.getX() + ph * grid.getWidth(), (float) grid.getY(), 2.0f, (float) grid.getHeight()); }
+        const float mid = area.getY() + 110.0f;
+        g.setColour (juce::Colours::lightgrey);
+        for (int x = 0; x < area.getWidth(); ++x)
+        {
+            const int bin = (int) (beatOf ((float) (area.getX() + x)) * kBins);
+            if (bin >= 0 && bin < kPeaks) { const float h = juce::jmin (1.0f, proc.peaks[(size_t) bin].load()) * 100.0f; g.fillRect ((float) (area.getX() + x), mid - h, 1.0f, h * 2 + 1); }
+        }
+        const auto v = proc.getRegions();
+        for (int i = 0; i < (int) v.size(); ++i)
+        {
+            const auto& r = v[(size_t) i];
+            const juce::Rectangle<float> box (xOf (r.start), laneY (r.fx), xOf (r.end) - xOf (r.start), 22.0f);
+            g.setColour (juce::Colour (kCol[r.fx]).withAlpha (0.18f));
+            g.fillRect (box.getX(), (float) area.getY(), box.getWidth(), 220.0f);
+            g.setColour (juce::Colour (kCol[r.fx]).withMultipliedAlpha (0.35f + 0.65f * r.amount));
+            g.fillRoundedRectangle (box, 4.0f);
+            if (i == selected) { g.setColour (juce::Colours::white); g.drawRoundedRectangle (box, 4.0f, 2.0f); }
+        }
+        const double ph = proc.playhead.load();
+        if (ph >= 0) { g.setColour (juce::Colours::white); g.fillRect (xOf (ph), (float) area.getY(), 2.0f, (float) area.getHeight()); }
     }
 
     void resized() override
     {
-        grid = { 20, 50, getWidth() - 40, 260 };
-        for (int i = 0; i < kLanes; ++i) knobs[i].setBounds (30 + i * 150, 320, 80, 72);
-        clear.setBounds (getWidth() - 110, 12, 90, 28);
+        for (int i = 0; i < trazo::NumFx; ++i) tools[i].setBounds (16 + i * 120, 12, 112, 30);
+        undo.setBounds (getWidth() - 106, 12, 90, 30);
+        area = { 16, 54, getWidth() - 32, 350 };
+        amount.setBounds (16, 416, getWidth() - 32, 30);
     }
-    void mouseDown (const juce::MouseEvent& e) override { draw (e); }
-    void mouseDrag (const juce::MouseEvent& e) override { draw (e); }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        drag = 0;
+        if (! area.contains (e.getPosition())) return;
+        auto v = proc.getRegions();
+        selected = -1;
+        for (int i = 0; i < (int) v.size(); ++i)
+        {
+            const auto& r = v[(size_t) i];
+            if (e.position.y >= laneY (r.fx) && e.position.y < laneY (r.fx) + 22 && e.position.x >= xOf (r.start) - 4 && e.position.x <= xOf (r.end) + 4) selected = i;
+        }
+        history.push_back (v);
+        if (selected >= 0)
+        {
+            auto& r = v[(size_t) selected];
+            if (e.mods.isRightButtonDown()) { v.erase (v.begin() + selected); selected = -1; proc.setRegions (v); return; }
+            drag = std::abs (e.position.x - xOf (r.start)) < 7 ? 2 : std::abs (e.position.x - xOf (r.end)) < 7 ? 3 : 1;
+            anchor = beatOf (e.position.x); original = r;
+            amount.setValue (r.amount, juce::dontSendNotification);
+        }
+        else if (! e.mods.isRightButtonDown() && (int) v.size() < trazo::kMaxRegions)
+        {
+            const double s = snap (beatOf (e.position.x), e);
+            v.push_back ({ s, s + 0.25, fx, (float) amount.getValue() });
+            selected = (int) v.size() - 1; drag = 4; anchor = s; proc.setRegions (v);
+        }
+    }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        auto v = proc.getRegions();
+        if (drag == 0 || selected < 0 || selected >= (int) v.size()) return;
+        auto& r = v[(size_t) selected];
+        const double now = snap (beatOf (e.position.x), e);
+        if (drag == 1) { const double s = juce::jmax (0.0, snap (original.start + beatOf (e.position.x) - anchor, e)); r.start = s; r.end = s + original.end - original.start; }
+        if (drag == 2) r.start = juce::jlimit (0.0, r.end - 0.0625, now);
+        if (drag == 3) r.end = juce::jmax (r.start + 0.0625, now);
+        if (drag == 4) { r.start = juce::jmax (0.0, juce::jmin (anchor, now)); r.end = juce::jmax (anchor, now, r.start + 0.0625); }
+        proc.setRegions (v);
+    }
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        if (e.mods.isCtrlDown()) span = juce::jlimit (2.0, 64.0, span * (w.deltaY > 0 ? 0.8 : 1.25));
+        else first = juce::jlimit (0.0, 256.0 - span, first - w.deltaY * span * 0.5);
+    }
 
 private:
-    void draw (const juce::MouseEvent& e) // clic izquierdo pinta, derecho borra
-    {
-        if (! grid.contains (e.getPosition())) return;
-        const int s = juce::jmin (kSteps - 1, (e.x - grid.getX()) * kSteps / grid.getWidth());
-        const int l = juce::jmin (kLanes - 1, (e.y - grid.getY()) * kLanes / grid.getHeight());
-        if (e.mods.isRightButtonDown()) proc.lanes[l].fetch_and (~(1u << s));
-        else                            proc.lanes[l].fetch_or (1u << s);
-        repaint();
-    }
+    float xOf (double b) const { return (float) (area.getX() + (b - first) / span * area.getWidth()); }
+    double beatOf (float x) const { return first + (x - area.getX()) / area.getWidth() * span; }
+    float laneY (int f) const { return (float) (area.getY() + 224 + f * 25); }
+    static double snap (double b, const juce::MouseEvent& e) { return e.mods.isShiftDown() ? b : std::round (b * 4.0) / 4.0; }
     void timerCallback() override { repaint(); }
 
     TrazoProcessor& proc;
-    juce::Rectangle<int> grid;
-    juce::Slider knobs[kLanes];
-    std::unique_ptr<juce::SliderParameterAttachment> links[kLanes];
-    juce::TextButton clear { "BORRAR" };
+    juce::TextButton tools[trazo::NumFx], undo { "DESHACER" };
+    juce::Slider amount;
+    juce::Rectangle<int> area;
+    std::vector<std::vector<Region>> history;
+    Region original;
+    double first = 0, span = 8, anchor = 0;
+    int fx = 0, selected = -1, drag = 0;
 };
 
 juce::AudioProcessorEditor* TrazoProcessor::createEditor() { return new TrazoEditor (*this); }
