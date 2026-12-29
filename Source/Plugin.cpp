@@ -5,7 +5,7 @@ using trazo::Region;
 
 static const char* const kNames[] = { "REVERSE", "STUTTER", "TAPE STOP", "PHONE", "THROW" };
 static const juce::uint32 kCol[] = { 0xff4aa8e8, 0xfff2d04b, 0xfff28ab2, 0xff6ed39a, 0xfff0523d };
-static constexpr int kBins = 32, kPeaks = 256 * 32; // 64 compases
+static constexpr int kBins = 32, kPeaks = 1024 * 32; // 256 compases
 
 class TrazoProcessor : public juce::AudioProcessor
 {
@@ -135,6 +135,12 @@ public:
             g.setColour (juce::Colours::white.withAlpha (std::fmod (b, 4.0) == 0 ? 0.25f : 0.08f));
             g.fillRect (xOf (b), (float) area.getY(), 1.0f, (float) area.getHeight());
         }
+        const double pos = proc.playhead.load();
+        g.setColour (juce::Colours::white);
+        g.setFont (14.0f);
+        g.drawText ("Vista desde compas " + juce::String ((int) (first / 4.0) + 1)
+                      + (pos >= 0 ? "  |  sonando: compas " + juce::String ((int) (pos / 4.0) + 1) : juce::String ("  |  detenido")),
+                    area.reduced (10, 6), juce::Justification::topLeft);
         const float mid = area.getY() + 110.0f;
         g.setColour (juce::Colours::lightgrey);
         for (int x = 0; x < area.getWidth(); ++x)
@@ -207,7 +213,7 @@ public:
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
         if (e.mods.isCtrlDown()) span = juce::jlimit (2.0, 64.0, span * (w.deltaY > 0 ? 0.8 : 1.25));
-        else first = juce::jlimit (0.0, 256.0 - span, first - w.deltaY * span * 0.5);
+        else first = juce::jlimit (0.0, 1024.0 - span, first - w.deltaY * span * 0.5);
     }
 
 private:
@@ -215,7 +221,14 @@ private:
     double beatOf (float x) const { return first + (x - area.getX()) / area.getWidth() * span; }
     float laneY (int f) const { return (float) (area.getY() + 224 + f * 25); }
     static double snap (double b, const juce::MouseEvent& e) { return e.mods.isShiftDown() ? b : std::round (b * 4.0) / 4.0; }
-    void timerCallback() override { repaint(); }
+    void timerCallback() override // la vista sigue a la reproduccion
+    {
+        const double ph = proc.playhead.load();
+        if (ph >= 0 && drag == 0 && (ph < first || ph >= first + span))
+            first = juce::jlimit (0.0, 1024.0 - span, std::floor (ph / span) * span);
+        repaint();
+    }
+    void mouseUp (const juce::MouseEvent&) override { drag = 0; }
 
     TrazoProcessor& proc;
     juce::TextButton tools[trazo::NumFx], undo { "DESHACER" };
