@@ -22,11 +22,11 @@ public:
     void processBlock (juce::AudioBuffer<float>& b, juce::MidiBuffer&) override
     {
         juce::ScopedNoDenormals nd;
-        double bpm = 120, ppq = 0; bool playing = false;
+        double bpm = manualBpm.load(), ppq = 0; bool playing = false;
         if (auto* h = getPlayHead())
             if (auto pos = h->getPosition())
             {
-                bpm = pos->getBpm().orFallback (120.0);
+                bpm = pos->getBpm().orFallback (bpm);
                 ppq = pos->getPpqPosition().orFallback (0.0);
                 playing = pos->getIsPlaying();
             }
@@ -59,15 +59,20 @@ public:
     void getStateInformation (juce::MemoryBlock& d) override
     {
         juce::MemoryOutputStream s (d, false);
-        for (auto& r : getRegions()) { s.writeDouble (r.start); s.writeDouble (r.end); s.writeInt (r.fx); s.writeFloat (r.amount); }
+        s.writeInt (0x545a3032); s.writeFloat (manualBpm);
+        for (auto& r : getRegions()) { s.writeDouble (r.start); s.writeDouble (r.end); s.writeInt (r.fx); s.writeFloat (r.amount); for (float v : r.p) s.writeFloat (v); }
     }
     void setStateInformation (const void* data, int n) override
     {
         juce::MemoryInputStream s (data, (size_t) n, false);
         std::vector<Region> v;
+        const bool v2 = s.readInt() == 0x545a3032;
+        if (v2) manualBpm = s.readFloat(); else s.setPosition (0);
         while (s.getNumBytesRemaining() >= 24)
         {
             Region r; r.start = s.readDouble(); r.end = s.readDouble(); r.fx = juce::jlimit (0, trazo::NumFx - 1, s.readInt()); r.amount = s.readFloat();
+            setDefaults (r.p, r.fx);
+            if (v2) for (float& x : r.p) x = s.readFloat();
             v.push_back (r);
         }
         setRegions (v);
@@ -87,6 +92,8 @@ public:
 
     std::array<std::atomic<float>, kPeaks> peaks;
     std::atomic<double> playhead { -1.0 };
+    std::atomic<float> manualBpm { 120.0f };
+    bool captured (const Region& r) const { return engine.swell.isCaptured (r.start, r.end); }
 
 private:
     trazo::Engine engine;
@@ -107,21 +114,36 @@ public:
             b.setButtonText (kNames[i]);
             b.setColour (juce::TextButton::buttonOnColourId, juce::Colour (kCol[i]).darker());
             b.setClickingTogglesState (true); b.setRadioGroupId (1);
-            b.onClick = [this, i] { fx = i; };
+            b.onClick = [this, i] { fx = i; selected = -1; showKnobs(); };
             addAndMakeVisible (b);
         }
         tools[0].setToggleState (true, juce::dontSendNotification);
-        undo.onClick = [this] { if (! history.empty()) { proc.setRegions (history.back()); history.pop_back(); selected = -1; } };
+        undo.onClick = [this] { if (! history.empty()) { proc.setRegions (history.back()); history.pop_back(); selected = -1; showKnobs(); } };
         addAndMakeVisible (undo);
-        amount.setRange (0.0, 1.0); amount.setValue (1.0);
-        amount.onDragStart = [this] { history.push_back (proc.getRegions()); };
-        amount.onValueChange = [this]
+        for (int i = 0; i < 8; ++i)
         {
-            auto v = proc.getRegions();
-            if (selected >= 0 && selected < (int) v.size()) { v[(size_t) selected].amount = (float) amount.getValue(); proc.setRegions (v); }
-        };
-        addAndMakeVisible (amount);
-        setSize (900, 460);
+            auto& k = knob[i];
+            k.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+            k.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 70, 18);
+            addAndMakeVisible (k); addAndMakeVisible (label[i]);
+            label[i].setJustificationType (juce::Justification::centred);
+            if (i == 7) continue;
+            k.onDragStart = [this] { history.push_back (proc.getRegions()); };
+            k.onValueChange = [this, i]
+            {
+                const auto& d = kKnobs[shownFx][i];
+                auto v = proc.getRegions();
+                if (selected < 0 || selected >= (int) v.size()) return;
+                auto& r = v[(size_t) selected];
+                (d.idx < 0 ? r.amount : r.p[d.idx]) = (float) knob[i].getValue();
+                proc.setRegions (v);
+            };
+        }
+        label[7].setText ("BPM sin host", juce::dontSendNotification);
+        knob[7].setRange (40, 240, 0.1); knob[7].setValue (p.manualBpm.load(), juce::dontSendNotification);
+        knob[7].onValueChange = [this] { proc.manualBpm = (float) knob[7].getValue(); };
+        setSize (900, 520);
+        showKnobs();
         startTimerHz (30);
     }
 
@@ -141,6 +163,9 @@ public:
         g.drawText ("Vista desde compas " + juce::String ((int) (first / 4.0) + 1)
                       + (pos >= 0 ? "  |  sonando: compas " + juce::String ((int) (pos / 4.0) + 1) : juce::String ("  |  detenido")),
                     area.reduced (10, 6), juce::Justification::topLeft);
+        if (selected >= 0 && selected < (int) proc.getRegions().size() && proc.getRegions()[(size_t) selected].fx == trazo::Reverse)
+            g.drawText (proc.captured (proc.getRegions()[(size_t) selected]) ? "REVERSE: silaba capturada" : "REVERSE: reproduci la region una vez para capturarla",
+                        area.reduced (10, 26), juce::Justification::topLeft);
         const float mid = area.getY() + 110.0f;
         g.setColour (juce::Colours::lightgrey);
         for (int x = 0; x < area.getWidth(); ++x)
@@ -168,7 +193,7 @@ public:
         for (int i = 0; i < trazo::NumFx; ++i) tools[i].setBounds (16 + i * 120, 12, 112, 30);
         undo.setBounds (getWidth() - 106, 12, 90, 30);
         area = { 16, 54, getWidth() - 32, 350 };
-        amount.setBounds (16, 416, getWidth() - 32, 30);
+        for (int i = 0; i < 8; ++i) { label[i].setBounds (16 + i * 108, 410, 108, 18); knob[i].setBounds (16 + i * 108, 430, 108, 80); }
     }
 
     void mouseDown (const juce::MouseEvent& e) override
@@ -186,18 +211,36 @@ public:
         if (selected >= 0)
         {
             auto& r = v[(size_t) selected];
-            if (e.mods.isRightButtonDown()) { v.erase (v.begin() + selected); selected = -1; proc.setRegions (v); return; }
+            if (e.mods.isRightButtonDown()) { v.erase (v.begin() + selected); selected = -1; proc.setRegions (v); showKnobs(); return; }
             drag = std::abs (e.position.x - xOf (r.start)) < 7 ? 2 : std::abs (e.position.x - xOf (r.end)) < 7 ? 3 : 1;
             anchor = beatOf (e.position.x); original = r;
-            amount.setValue (r.amount, juce::dontSendNotification);
         }
         else if (! e.mods.isRightButtonDown() && (int) v.size() < trazo::kMaxRegions)
         {
             const double s = snap (beatOf (e.position.x), e);
-            v.push_back ({ s, s + 0.25, fx, (float) amount.getValue() });
+            Region n { s, s + 0.25, fx, 1.0f }; setDefaults (n.p, fx); v.push_back (n);
             selected = (int) v.size() - 1; drag = 4; anchor = s; proc.setRegions (v);
         }
     }
+    void showKnobs()
+    {
+        const auto v = proc.getRegions();
+        const bool has = selected >= 0 && selected < (int) v.size();
+        shownFx = has ? v[(size_t) selected].fx : fx;
+        for (int i = 0; i < 7; ++i)
+        {
+            const auto& d = kKnobs[shownFx][i];
+            knob[i].setVisible (has && d.name); label[i].setVisible (has && d.name);
+            if (! d.name) continue;
+            label[i].setText (d.name, juce::dontSendNotification);
+            const bool isDiv = juce::String (d.name) == "DIVISION"; const int f = shownFx;
+            knob[i].textFromValueFunction = [isDiv, f] (double x) { return isDiv ? juce::String (f == trazo::Throw ? kThrowName[(int) x] : kStutName[(int) x]) : juce::String (x, 2); };
+            knob[i].setRange (d.lo, d.hi, d.step);
+            if (has) knob[i].setValue (d.idx < 0 ? v[(size_t) selected].amount : v[(size_t) selected].p[d.idx], juce::dontSendNotification);
+            knob[i].updateText();
+        }
+    }
+    void mouseUp (const juce::MouseEvent&) override { drag = 0; showKnobs(); }
     void mouseDrag (const juce::MouseEvent& e) override
     {
         auto v = proc.getRegions();
@@ -228,11 +271,12 @@ private:
             first = juce::jlimit (0.0, 1024.0 - span, std::floor (ph / span) * span);
         repaint();
     }
-    void mouseUp (const juce::MouseEvent&) override { drag = 0; }
 
     TrazoProcessor& proc;
     juce::TextButton tools[trazo::NumFx], undo { "DESHACER" };
-    juce::Slider amount;
+    juce::Slider knob[8];
+    juce::Label label[8];
+    int shownFx = 0;
     juce::Rectangle<int> area;
     std::vector<std::vector<Region>> history;
     Region original;
